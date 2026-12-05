@@ -180,6 +180,8 @@ The default control socket is `/run/namae/ctl.sock`; override it with `--socket`
 
 The daemon does not watch files. After changing the main config, a drop-in, or `secret_file`, run `namae ctl reload` or send `SIGHUP`.
 
+`namae ctl reload` waits for the reload to complete and reports its result. A failed reload returns `{"ok": false, "error": "..."}` and a nonzero exit status. `SIGHUP` failures are reported in the daemon log.
+
 - Valid configuration is swapped atomically.
 - Invalid configuration is rejected and the previous one stays active.
 - Records, seeds, TTLs, and intervals reload without a restart.

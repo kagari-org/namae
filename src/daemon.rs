@@ -125,10 +125,12 @@ pub async fn run(config_path: PathBuf, config_dir: PathBuf, ctl_path: PathBuf) -
                     warn!("reload failed: {error:#}");
                 }
             }
-            Some(()) = reload_rx.recv() => {
-                if let Err(error) = reload(&config_path, &config_dir, &config, &store, &interfaces, &dns, &gossip).await {
+            Some(result_tx) = reload_rx.recv() => {
+                let result = reload(&config_path, &config_dir, &config, &store, &interfaces, &dns, &gossip).await;
+                if let Err(error) = &result {
                     warn!("reload failed: {error:#}");
                 }
+                let _ = result_tx.send(result);
             }
             _ = sigterm.recv() => {
                 info!("SIGTERM received");

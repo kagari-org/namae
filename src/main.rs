@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -113,6 +113,12 @@ async fn main() -> Result<()> {
             let value: serde_json::Value =
                 serde_json::from_str(line.trim()).context("invalid control response")?;
             println!("{}", serde_json::to_string_pretty(&value)?);
+            if value["ok"] == false {
+                bail!(
+                    "{}",
+                    value["error"].as_str().unwrap_or("control command failed")
+                );
+            }
             Ok(())
         }
     }

@@ -8,7 +8,7 @@ use tokio::{
     fs,
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
-    sync::{RwLock, mpsc},
+    sync::{RwLock, mpsc, oneshot},
 };
 use tracing::debug;
 
@@ -45,7 +45,7 @@ fn default_rtype() -> String {
 pub struct ControlState {
     pub store: Arc<RwLock<Store>>,
     pub gossip: GossipHandle,
-    pub reload_tx: mpsc::Sender<()>,
+    pub reload_tx: mpsc::Sender<oneshot::Sender<Result<()>>>,
     pub started: Instant,
 }
 
@@ -183,14 +183,27 @@ async fn handle_request(request: Request, state: &ControlState) -> Value {
                 }
             }
         }
-        Request::Reload => match state.reload_tx.send(()).await {
-            Ok(()) => json!({"ok": true}),
-            Err(error) => json!({"ok": false, "error": error.to_string()}),
-        },
+        Request::Reload => reload(&state.reload_tx).await,
         Request::Sync => {
             state.gossip.sync().await;
             json!({"ok": true})
         }
+    }
+}
+
+async fn reload(reload_tx: &mpsc::Sender<oneshot::Sender<Result<()>>>) -> Value {
+    let (result_tx, result_rx) = oneshot::channel();
+    let result = async {
+        reload_tx
+            .send(result_tx)
+            .await
+            .context("sending reload request")?;
+        result_rx.await.context("waiting for reload result")?
+    }
+    .await;
+    match result {
+        Ok(()) => json!({"ok": true}),
+        Err(error) => json!({"ok": false, "error": format!("{error:#}")}),
     }
 }
 
@@ -230,4 +243,69 @@ pub async fn connect(path: &Path) -> Result<tokio::net::UnixStream> {
     tokio::net::UnixStream::connect(path)
         .await
         .with_context(|| format!("connecting to {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reload_waits_for_completion() {
+        let (reload_tx, mut reload_rx) = mpsc::channel(1);
+        let response = reload(&reload_tx);
+        tokio::pin!(response);
+
+        assert!(futures::poll!(&mut response).is_pending());
+        let result_tx = reload_rx.try_recv().unwrap();
+        assert!(futures::poll!(&mut response).is_pending());
+        result_tx.send(Ok(())).unwrap();
+
+        assert_eq!(response.await, json!({"ok": true}));
+    }
+
+    #[tokio::test]
+    async fn reload_returns_error_chain() {
+        let (reload_tx, mut reload_rx) = mpsc::channel(1);
+        let (response, ()) = tokio::join!(reload(&reload_tx), async {
+            let result_tx = reload_rx.recv().await.unwrap();
+            let error = anyhow::anyhow!("invalid record").context("parsing config");
+            result_tx.send(Err(error)).unwrap();
+        });
+
+        assert_eq!(
+            response,
+            json!({"ok": false, "error": "parsing config: invalid record"})
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_fails_when_daemon_is_unavailable() {
+        let (reload_tx, reload_rx) = mpsc::channel(1);
+        drop(reload_rx);
+
+        let response = reload(&reload_tx).await;
+        assert_eq!(response["ok"], false);
+        assert!(
+            response["error"]
+                .as_str()
+                .unwrap()
+                .contains("sending reload request")
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_fails_when_result_is_dropped() {
+        let (reload_tx, mut reload_rx) = mpsc::channel(1);
+        let (response, ()) = tokio::join!(reload(&reload_tx), async {
+            drop(reload_rx.recv().await.unwrap());
+        });
+
+        assert_eq!(response["ok"], false);
+        assert!(
+            response["error"]
+                .as_str()
+                .unwrap()
+                .contains("waiting for reload result")
+        );
+    }
 }
