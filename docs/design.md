@@ -46,6 +46,7 @@ A full mesh is not required:
 - Queries outside the zone return `REFUSED`.
 - A process has one forward `zone`. Reverse authorities cover the whole `in-addr.arpa.` and `ip6.arpa.` trees.
 - A/AAAA records with `rdns = true` are also synthesized as PTR records. CNAME chains, ANY, wildcards, and SOA negative TTL are supported.
+- Forward queries use one immutable catalog snapshot. CNAME chains and terminal RRsets belong to the answer section; in-zone negative answers retain the chain and include SOA. CNAME loops and chains beyond 64 aliases return `SERVFAIL`.
 - No systemd-resolved, NSS, or resolv.conf integration; that is left to the operator.
 
 ### Security

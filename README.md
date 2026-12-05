@@ -156,6 +156,8 @@ Records from different origins use a deterministic conflict rule: higher `priori
 
 - Name exists, queried type does not: `NOERROR/NODATA` with SOA.
 - Name does not exist: `NXDOMAIN` with SOA.
+- `CNAME` and `ANY` queries return records at the queried name without following aliases. Other query types follow up to 64 CNAMEs within the zone and include the chain and terminal records in the answer section.
+- CNAME targets outside the zone are returned without recursion. In-zone missing targets and missing record types return `NXDOMAIN` or `NODATA` with SOA; loops and chains longer than 64 CNAMEs return `SERVFAIL`.
 - Outside the zone: `REFUSED`.
 - `AXFR`, `IXFR`, and `NOTIFY`: `REFUSED`.
 - A/AAAA records with `rdns = true` are also published as PTR records under `in-addr.arpa.` or `ip6.arpa.`.

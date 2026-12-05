@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     net::{IpAddr, SocketAddr},
     str::FromStr,
     sync::Arc,
@@ -8,23 +8,29 @@ use std::{
 
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
-use hickory_proto::rr::{
-    LowerName, Name, RData, Record,
-    rdata::{A, AAAA, CNAME, NS, PTR, SOA, TXT},
+use hickory_proto::{
+    op::{Edns, Header, MessageType, OpCode, ResponseCode},
+    rr::{
+        DNSClass, LowerName, Name, RData, Record, RecordType,
+        rdata::{A, AAAA, CNAME, NS, PTR, SOA, TXT},
+    },
+    serialize::binary::BinEncoder,
+    xfer::Protocol,
 };
 use hickory_server::{
     ServerFuture,
-    authority::{Catalog, ZoneType},
+    authority::{AuthorityObject, Catalog, MessageResponseBuilder, ZoneType},
     server::{Request, RequestHandler, ResponseHandler, ResponseInfo},
     store::in_memory::InMemoryAuthority,
 };
 use tokio::net::{TcpListener, UdpSocket};
+use tracing::error;
 
 use crate::store::{RecordData, Store};
 
 #[derive(Clone)]
 pub struct DnsHandler {
-    catalog: Arc<ArcSwap<Catalog>>,
+    catalog: Arc<ArcSwap<DnsCatalog>>,
 }
 
 #[async_trait::async_trait]
@@ -32,17 +38,194 @@ impl RequestHandler for DnsHandler {
     async fn handle_request<R: ResponseHandler>(
         &self,
         request: &Request,
-        response_handle: R,
+        mut response_handle: R,
     ) -> ResponseInfo {
-        self.catalog
-            .load()
+        let catalog = self.catalog.load_full();
+        if request.message_type() == MessageType::Query
+            && request.op_code() == OpCode::Query
+            && request.edns().is_none_or(|edns| edns.version() == 0)
+            && let Ok(info) = request.request_info()
+            && info.query.query_class() == DNSClass::IN
+            && !matches!(info.query.query_type(), RecordType::AXFR | RecordType::IXFR)
+            && let Some(answer) = catalog.answer(info.query.name(), info.query.query_type())
+        {
+            let mut header = Header::response_from_request(request.header());
+            header.set_authoritative(true);
+            header.set_response_code(answer.code);
+            let response_edns = request.edns().map(|edns| {
+                let mut response = Edns::new();
+                response.set_max_payload(edns.max_payload().max(512));
+                response.set_dnssec_ok(edns.flags().dnssec_ok);
+                response
+            });
+            let mut answer = answer;
+            if request.protocol() == Protocol::Udp {
+                let max_size = response_edns.as_ref().map_or(512, Edns::max_payload);
+                let mut bytes = Vec::with_capacity(512);
+                let mut encoder = BinEncoder::new(&mut bytes);
+                encoder.set_max_size(max_size);
+                let mut probe = MessageResponseBuilder::from_message_request(request);
+                if let Some(edns) = &response_edns {
+                    probe.edns(edns.clone());
+                }
+                let encoded = probe
+                    .build(header, answer.records.iter(), &[], answer.soa.iter(), &[])
+                    .destructive_emit(&mut encoder);
+                if encoded.is_err() || encoded.is_ok_and(|info| info.truncated()) {
+                    header.set_truncated(true);
+                    answer.records.clear();
+                    answer.soa = None;
+                }
+            }
+            let mut builder = MessageResponseBuilder::from_message_request(request);
+            if let Some(edns) = response_edns {
+                builder.edns(edns);
+            }
+            let response =
+                builder.build(header, answer.records.iter(), &[], answer.soa.iter(), &[]);
+            return response_handle
+                .send_response(response)
+                .await
+                .unwrap_or_else(|error| {
+                    error!("sending DNS response: {error}");
+                    let mut header = Header::response_from_request(request.header());
+                    header.set_response_code(ResponseCode::ServFail);
+                    header.into()
+                });
+        }
+        catalog
+            .catalog
             .handle_request(request, response_handle)
             .await
     }
 }
 
+const MAX_CNAME_CHAIN: usize = 64;
+
+struct DnsCatalog {
+    catalog: Catalog,
+    forward: Arc<dyn AuthorityObject>,
+    zone: LowerName,
+    records: BTreeMap<LowerName, Vec<Record>>,
+    names: HashSet<LowerName>,
+    soa: Record,
+}
+
+struct ForwardAnswer {
+    records: Vec<Record>,
+    code: ResponseCode,
+    soa: Option<Record>,
+}
+
+impl DnsCatalog {
+    fn records_at(&self, name: &LowerName) -> Option<&[Record]> {
+        if let Some(records) = self.records.get(name) {
+            return Some(records);
+        }
+        if self.names.contains(name) {
+            return Some(&[]);
+        }
+        let mut parent = name.base_name();
+        while self.zone.zone_of(&parent) {
+            if self.names.contains(&parent) {
+                let wildcard = Name::from(parent)
+                    .prepend_label("*")
+                    .expect("wildcard below a query ancestor is valid");
+                let wildcard = LowerName::from(wildcard);
+                return self
+                    .records
+                    .get(&wildcard)
+                    .map(Vec::as_slice)
+                    .or_else(|| self.names.contains(&wildcard).then_some(&[]));
+            }
+            if parent == self.zone {
+                break;
+            }
+            parent = parent.base_name();
+        }
+        None
+    }
+
+    fn is_forward(&self, name: &LowerName) -> bool {
+        self.catalog
+            .find(name)
+            .and_then(|authorities| authorities.first())
+            .is_some_and(|authority| Arc::ptr_eq(authority, &self.forward))
+    }
+
+    fn answer(&self, name: &LowerName, rtype: RecordType) -> Option<ForwardAnswer> {
+        if !self.is_forward(name) {
+            return None;
+        }
+        let mut answer = ForwardAnswer {
+            records: Vec::new(),
+            code: ResponseCode::NoError,
+            soa: None,
+        };
+        let mut name = name.clone();
+        let mut visited = HashSet::new();
+        loop {
+            if !self.is_forward(&name) {
+                return Some(answer);
+            }
+            if !visited.insert(name.clone()) {
+                answer.records.clear();
+                answer.code = ResponseCode::ServFail;
+                return Some(answer);
+            }
+            let records = match self.records_at(&name) {
+                Some(records) => records,
+                None => {
+                    answer.code = ResponseCode::NXDomain;
+                    answer.soa = Some(self.soa.clone());
+                    return Some(answer);
+                }
+            };
+            if rtype != RecordType::ANY
+                && let Some(cname) = records
+                    .iter()
+                    .find(|record| record.record_type() == RecordType::CNAME)
+            {
+                if answer.records.len() == MAX_CNAME_CHAIN {
+                    answer.records.clear();
+                    answer.code = ResponseCode::ServFail;
+                    return Some(answer);
+                }
+                let mut record = cname.clone();
+                record.set_name(Name::from(&name));
+                answer.records.push(record);
+                if rtype == RecordType::CNAME {
+                    return Some(answer);
+                }
+                let RData::CNAME(target) = cname.data() else {
+                    unreachable!();
+                };
+                let mut target = target.0.clone();
+                target.set_fqdn(true);
+                name = LowerName::from(target);
+                continue;
+            }
+            let before = answer.records.len();
+            answer.records.extend(
+                records
+                    .iter()
+                    .filter(|record| rtype == RecordType::ANY || record.record_type() == rtype)
+                    .cloned()
+                    .map(|mut record| {
+                        record.set_name(Name::from(&name));
+                        record
+                    }),
+            );
+            if answer.records.len() == before {
+                answer.soa = Some(self.soa.clone());
+            }
+            return Some(answer);
+        }
+    }
+}
+
 pub struct DnsService {
-    catalog: Arc<ArcSwap<Catalog>>,
+    catalog: Arc<ArcSwap<DnsCatalog>>,
     zone: Name,
     negative_ttl: u32,
 }
@@ -94,7 +277,7 @@ fn rdata(record: &RecordData) -> RData {
     }
 }
 
-fn build_catalog(zone: &Name, store: &Store, negative_ttl: u32) -> Result<Catalog> {
+fn build_catalog(zone: &Name, store: &Store, negative_ttl: u32) -> Result<DnsCatalog> {
     let mut authority = authority_for(zone, negative_ttl)?;
     let mut reverse = BTreeMap::new();
     for origin in ["in-addr.arpa.", "ip6.arpa."] {
@@ -130,12 +313,44 @@ fn build_catalog(zone: &Name, store: &Store, negative_ttl: u32) -> Result<Catalo
         }
     }
 
+    let zone = LowerName::from(zone.clone());
+    let mut records = BTreeMap::<_, Vec<_>>::new();
+    for (key, rrset) in authority.records_get_mut().iter() {
+        records
+            .entry(key.name().clone())
+            .or_default()
+            .extend(rrset.records_without_rrsigs().cloned());
+    }
+    let soa = records[&zone]
+        .iter()
+        .find(|record| record.record_type() == RecordType::SOA)
+        .expect("authority contains an SOA")
+        .clone();
+    let mut names = HashSet::new();
+    for name in records.keys() {
+        let mut name = name.clone();
+        loop {
+            names.insert(name.clone());
+            if name == zone {
+                break;
+            }
+            name = name.base_name();
+        }
+    }
+    let forward: Arc<dyn AuthorityObject> = Arc::new(authority);
     let mut catalog = Catalog::new();
-    catalog.upsert(LowerName::from(zone.clone()), vec![Arc::new(authority)]);
+    catalog.upsert(zone.clone(), vec![forward.clone()]);
     for (zone, authority) in reverse {
         catalog.upsert(LowerName::from(zone), vec![Arc::new(authority)]);
     }
-    Ok(catalog)
+    Ok(DnsCatalog {
+        catalog,
+        forward,
+        zone,
+        records,
+        names,
+        soa,
+    })
 }
 
 fn authority_for(origin: &Name, negative_ttl: u32) -> Result<InMemoryAuthority> {
@@ -328,15 +543,9 @@ mod semantics_tests {
         assert!(response.answers().iter().any(|record| {
             matches!(record.data(), RData::CNAME(cname) if cname.0.to_string() == "target.namae.")
         }));
-        assert!(
-            response
-                .answers()
-                .iter()
-                .chain(response.additionals())
-                .any(|record| {
-                    matches!(record.data(), RData::A(a) if a.0.to_string() == "10.0.0.2")
-                })
-        );
+        assert!(response.answers().iter().any(|record| {
+            matches!(record.data(), RData::A(a) if a.0.to_string() == "10.0.0.2")
+        }));
 
         let response = ask(15356, "target.namae.", RecordType::ANY).await;
         assert_eq!(response.response_code(), ResponseCode::NoError);
