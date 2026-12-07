@@ -56,9 +56,26 @@ pub async fn run(config_path: PathBuf, config_dir: PathBuf, ctl_path: PathBuf) -
         loaded.raw.negative_ttl,
     )?);
     let config = Arc::new(ArcSwap::from(loaded.clone()));
-    let initial_peers: HashSet<SocketAddr> = snapshot.peers.iter().map(|peer| peer.addr).collect();
+    let route_peers = Arc::new(RwLock::new(
+        snapshot
+            .peers
+            .iter()
+            .map(|peer| peer.addr)
+            .collect::<HashSet<SocketAddr>>(),
+    ));
     let initial_peer_count = snapshot.peers.len();
     let gossip = gossip::start(store.clone(), loaded.clone(), snapshot.peers).await?;
+    let seeds = Arc::new(RwLock::new(
+        loaded
+            .raw
+            .seeds
+            .iter()
+            .copied()
+            .collect::<HashSet<SocketAddr>>(),
+    ));
+    for seed in &loaded.raw.seeds {
+        gossip.add_peer(*seed);
+    }
 
     let mut dns_task = {
         let dns = dns.clone();
@@ -80,18 +97,21 @@ pub async fn run(config_path: PathBuf, config_dir: PathBuf, ctl_path: PathBuf) -
 
     let (monitor_task, netlink_rx) =
         netlink::monitor(loaded.raw.proto, loaded.raw.port).context("starting netlink monitor")?;
-    let netlink_shared = NetlinkShared {
+    let runtime = Runtime {
         store: store.clone(),
         interfaces: interfaces.clone(),
         config: config.clone(),
         dns: dns.clone(),
         gossip: gossip.clone(),
+        seeds: seeds.clone(),
+        route_peers: route_peers.clone(),
         proto: loaded.raw.proto,
         port: loaded.raw.port,
     };
     let mut netlink_task = {
+        let runtime = runtime.clone();
         tokio::spawn(async move {
-            netlink_supervisor(netlink_shared, monitor_task, netlink_rx, initial_peers).await;
+            netlink_supervisor(runtime, monitor_task, netlink_rx).await;
         })
     };
 
@@ -127,12 +147,12 @@ pub async fn run(config_path: PathBuf, config_dir: PathBuf, ctl_path: PathBuf) -
     let result = loop {
         tokio::select! {
             _ = sighup.recv() => {
-                if let Err(error) = reload(&config_path, &config_dir, &config, &store, &interfaces, &dns, &gossip).await {
+                if let Err(error) = reload(&config_path, &config_dir, &runtime).await {
                     warn!("reload failed: {error:#}");
                 }
             }
             Some(result_tx) = reload_rx.recv() => {
-                let result = reload(&config_path, &config_dir, &config, &store, &interfaces, &dns, &gossip).await;
+                let result = reload(&config_path, &config_dir, &runtime).await;
                 if let Err(error) = &result {
                     warn!("reload failed: {error:#}");
                 }
@@ -168,17 +188,9 @@ pub async fn run(config_path: PathBuf, config_dir: PathBuf, ctl_path: PathBuf) -
     result
 }
 
-async fn reload(
-    config_path: &Path,
-    config_dir: &Path,
-    config: &Arc<ArcSwap<LoadedConfig>>,
-    store: &Arc<RwLock<Store>>,
-    interfaces: &Arc<RwLock<HashMap<String, Vec<IpAddr>>>>,
-    dns: &Arc<DnsService>,
-    gossip: &GossipHandle,
-) -> Result<()> {
+async fn reload(config_path: &Path, config_dir: &Path, shared: &Runtime) -> Result<()> {
     let new = LoadedConfig::load(config_path, config_dir)?;
-    let old = config.load();
+    let old = shared.config.load();
     if new.zone != old.zone {
         bail!("changing zone requires a restart");
     }
@@ -195,12 +207,63 @@ async fn reload(
     }
     let secret_changed = new.secret != old.secret;
     let new_secret = new.secret.clone();
+    let new_seeds = new
+        .raw
+        .seeds
+        .iter()
+        .copied()
+        .collect::<HashSet<SocketAddr>>();
     drop(old);
-    config.store(Arc::new(new));
+    shared.config.store(Arc::new(new));
     if secret_changed {
-        gossip.set_secret(new_secret).await;
+        shared.gossip.set_secret(new_secret).await;
     }
-    refresh_local(store, config, interfaces, dns, gossip).await
+    apply_seeds(
+        &shared.gossip,
+        &shared.seeds,
+        &shared.route_peers,
+        new_seeds,
+    )
+    .await;
+    refresh_local(
+        &shared.store,
+        &shared.config,
+        &shared.interfaces,
+        &shared.dns,
+        &shared.gossip,
+    )
+    .await
+}
+
+async fn apply_seeds(
+    gossip: &GossipHandle,
+    seeds: &Arc<RwLock<HashSet<SocketAddr>>>,
+    route_peers: &Arc<RwLock<HashSet<SocketAddr>>>,
+    new_seeds: HashSet<SocketAddr>,
+) {
+    let (removed, added) = {
+        let current = seeds.read().await;
+        let removed = current.difference(&new_seeds).copied().collect::<Vec<_>>();
+        let added = new_seeds.difference(&current).copied().collect::<Vec<_>>();
+        (removed, added)
+    };
+    let routed = route_peers
+        .read()
+        .await
+        .iter()
+        .copied()
+        .collect::<HashSet<_>>();
+    let mut current = seeds.write().await;
+    for seed in removed {
+        if !routed.contains(&seed) {
+            gossip.remove_peer(seed);
+        }
+        current.remove(&seed);
+    }
+    for seed in added {
+        gossip.add_peer(seed);
+        current.insert(seed);
+    }
 }
 
 async fn refresh_local(
@@ -242,24 +305,26 @@ const INTERFACE_RESYNC_INTERVAL: Duration = Duration::from_secs(30);
 const NETLINK_REOPEN_INITIAL_DELAY: Duration = Duration::from_secs(1);
 const NETLINK_REOPEN_MAX_DELAY: Duration = Duration::from_secs(30);
 
-struct NetlinkShared {
+#[derive(Clone)]
+struct Runtime {
     store: Arc<RwLock<Store>>,
     interfaces: Arc<RwLock<HashMap<String, Vec<IpAddr>>>>,
     config: Arc<ArcSwap<LoadedConfig>>,
     dns: Arc<DnsService>,
     gossip: GossipHandle,
+    seeds: Arc<RwLock<HashSet<SocketAddr>>>,
+    route_peers: Arc<RwLock<HashSet<SocketAddr>>>,
     proto: Proto,
     port: u16,
 }
 
 async fn netlink_supervisor(
-    shared: NetlinkShared,
+    shared: Runtime,
     mut monitor_task: JoinHandle<Result<()>>,
     mut rx: mpsc::Receiver<NetlinkEvent>,
-    mut known_peers: HashSet<SocketAddr>,
 ) {
     loop {
-        netlink_loop(&shared, &mut rx, &mut known_peers).await;
+        netlink_loop(&shared, &mut rx).await;
 
         let reason = match monitor_task.await {
             Ok(Ok(())) => "netlink monitor stopped".to_string(),
@@ -281,17 +346,13 @@ async fn netlink_supervisor(
             }
         };
 
-        if let Err(error) = resync_after_restart(&shared, &mut known_peers).await {
+        if let Err(error) = resync_after_restart(&shared).await {
             warn!("resyncing after netlink monitor restart: {error:#}");
         }
     }
 }
 
-async fn netlink_loop(
-    shared: &NetlinkShared,
-    rx: &mut mpsc::Receiver<NetlinkEvent>,
-    known_peers: &mut HashSet<SocketAddr>,
-) {
+async fn netlink_loop(shared: &Runtime, rx: &mut mpsc::Receiver<NetlinkEvent>) {
     let mut resync = tokio::time::interval(INTERFACE_RESYNC_INTERVAL);
     resync.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     resync.tick().await;
@@ -303,12 +364,14 @@ async fn netlink_loop(
                     NetlinkEvent::PeerUp(peer) => {
                         if !is_local(&shared.interfaces, peer.addr.ip()).await {
                             shared.gossip.add_peer(peer.addr);
-                            known_peers.insert(peer.addr);
+                            shared.route_peers.write().await.insert(peer.addr);
                         }
                     }
                     NetlinkEvent::PeerDown(peer) => {
-                        shared.gossip.remove_peer(peer.addr);
-                        known_peers.remove(&peer.addr);
+                        if !shared.seeds.read().await.contains(&peer.addr) {
+                            shared.gossip.remove_peer(peer.addr);
+                        }
+                        shared.route_peers.write().await.remove(&peer.addr);
                     }
                     NetlinkEvent::AddrUp { interface, addr } => {
                         {
@@ -362,7 +425,7 @@ async fn netlink_loop(
     }
 }
 
-async fn resync_interfaces(shared: &NetlinkShared) {
+async fn resync_interfaces(shared: &Runtime) {
     let fresh = match netlink::interface_addresses().await {
         Ok(fresh) => fresh,
         Err(error) => {
@@ -393,10 +456,7 @@ async fn resync_interfaces(shared: &NetlinkShared) {
     }
 }
 
-async fn resync_after_restart(
-    shared: &NetlinkShared,
-    known_peers: &mut HashSet<SocketAddr>,
-) -> Result<()> {
+async fn resync_after_restart(shared: &Runtime) -> Result<()> {
     let snapshot = netlink::snapshot(shared.proto, shared.port).await?;
     let interfaces_changed = {
         let mut current = shared.interfaces.write().await;
@@ -419,12 +479,16 @@ async fn resync_after_restart(
     }
 
     let fresh: HashSet<SocketAddr> = snapshot.peers.iter().map(|peer| peer.addr).collect();
-    for addr in known_peers.difference(&fresh).copied().collect::<Vec<_>>() {
-        shared.gossip.remove_peer(addr);
-        known_peers.remove(&addr);
+    let seeds = shared.seeds.read().await.clone();
+    let mut route_peers = shared.route_peers.write().await;
+    for addr in route_peers.difference(&fresh).copied().collect::<Vec<_>>() {
+        if !seeds.contains(&addr) {
+            shared.gossip.remove_peer(addr);
+        }
+        route_peers.remove(&addr);
     }
     for peer in &snapshot.peers {
-        if known_peers.insert(peer.addr) {
+        if route_peers.insert(peer.addr) {
             shared.gossip.add_peer(peer.addr);
         }
     }

@@ -15,7 +15,14 @@
 
       devShells.default = pkgs.mkShell {
         buildInputs = with pkgs; [];
-        nativeBuildInputs = with pkgs; [ rustc cargo clippy rustfmt ];
+        nativeBuildInputs = with pkgs; [
+          rustc
+          cargo
+          clippy
+          rustfmt
+          dnsutils
+          iproute2
+        ];
       };
     };
   };

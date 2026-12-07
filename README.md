@@ -228,9 +228,10 @@ DIG=$(command -v dig) ./tests/netns_mem.sh
 DIG=$(command -v dig) ./tests/netns_ipv6.sh
 DIG=$(command -v dig) ./tests/netns_dualstack.sh
 ./tests/netns_backoff.sh
+./tests/netns_seed.sh
 ```
 
-`netns_e2e.sh` covers a three-node partial mesh, PTR, and route flap. `netns_chaos.sh` covers a four-node ring, partition and heal, 10% packet loss on both links of a node, node offline record expiry, and restart/resync. `netns_scale.sh` covers a six-node ring with a chord, split-brain partition, node loss/restart, packet loss on both links of a node, explicit reload, and delete propagation. `netns_mem.sh` repeatedly restarts nodes, flaps routes, and explicitly reloads unique records while checking RSS, thread count, and file descriptors. `netns_backoff.sh` verifies that a route without `namae` is retried with increasing delays and stops retrying when the route is removed. `netns_ipv6.sh` verifies IPv6 `/128` route discovery and gossip over a veth pair. `netns_dualstack.sh` verifies that a node reachable over multiple IPv4 and IPv6 addresses keeps a single stable gossip connection, preferring IPv4 and then a deterministic endpoint key.
+`netns_e2e.sh` covers a three-node partial mesh, PTR, and route flap. `netns_chaos.sh` covers a four-node ring, partition and heal, 10% packet loss on both links of a node, node offline record expiry, and restart/resync. `netns_scale.sh` covers a six-node ring with a chord, split-brain partition, node loss/restart, packet loss on both links of a node, explicit reload, and delete propagation. `netns_mem.sh` repeatedly restarts nodes, flaps routes, and explicitly reloads unique records while checking RSS, thread count, and file descriptors. `netns_backoff.sh` verifies that a route without `namae` is retried with increasing delays and stops retrying when the route is removed. `netns_ipv6.sh` verifies IPv6 `/128` route discovery and gossip over a veth pair. `netns_dualstack.sh` verifies that a node reachable over multiple IPv4 and IPv6 addresses keeps a single stable gossip connection, preferring IPv4 and then a deterministic endpoint key. `netns_seed.sh` verifies that a manual seed is connected, stays connected while either the seed or its route is still present, and disconnects when both are removed.
 
 ## Documentation
 
