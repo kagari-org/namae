@@ -1,21 +1,22 @@
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::{
     signal::unix::{SignalKind, signal},
     sync::{RwLock, mpsc},
+    task::JoinHandle,
 };
 use tracing::{error, info, warn};
 
 use crate::{
-    config::LoadedConfig,
+    config::{LoadedConfig, Proto},
     control::{self, ControlState},
     dns::DnsService,
     gossip::{self, GossipHandle},
@@ -55,6 +56,7 @@ pub async fn run(config_path: PathBuf, config_dir: PathBuf, ctl_path: PathBuf) -
         loaded.raw.negative_ttl,
     )?);
     let config = Arc::new(ArcSwap::from(loaded.clone()));
+    let initial_peers: HashSet<SocketAddr> = snapshot.peers.iter().map(|peer| peer.addr).collect();
     let initial_peer_count = snapshot.peers.len();
     let gossip = gossip::start(store.clone(), loaded.clone(), snapshot.peers).await?;
 
@@ -76,16 +78,20 @@ pub async fn run(config_path: PathBuf, config_dir: PathBuf, ctl_path: PathBuf) -
         tokio::spawn(async move { control::serve(&path, state).await })
     };
 
-    let (mut monitor_task, mut netlink_rx) =
+    let (monitor_task, netlink_rx) =
         netlink::monitor(loaded.raw.proto, loaded.raw.port).context("starting netlink monitor")?;
-    let netlink_loop = {
-        let store = store.clone();
-        let interfaces = interfaces.clone();
-        let config = config.clone();
-        let dns = dns.clone();
-        let gossip = gossip.clone();
+    let netlink_shared = NetlinkShared {
+        store: store.clone(),
+        interfaces: interfaces.clone(),
+        config: config.clone(),
+        dns: dns.clone(),
+        gossip: gossip.clone(),
+        proto: loaded.raw.proto,
+        port: loaded.raw.port,
+    };
+    let mut netlink_task = {
         tokio::spawn(async move {
-            netlink_loop(store, interfaces, config, dns, gossip, &mut netlink_rx).await;
+            netlink_supervisor(netlink_shared, monitor_task, netlink_rx, initial_peers).await;
         })
     };
 
@@ -140,11 +146,10 @@ pub async fn run(config_path: PathBuf, config_dir: PathBuf, ctl_path: PathBuf) -
                 info!("SIGINT received");
                 break Ok(());
             }
-            result = &mut monitor_task => {
+            result = &mut netlink_task => {
                 match result {
-                    Ok(Ok(())) => break Err(anyhow::anyhow!("netlink monitor stopped")),
-                    Ok(Err(error)) => break Err(error.context("netlink monitor")),
-                    Err(error) => break Err(anyhow::anyhow!("netlink monitor task: {error}")),
+                    Ok(()) => break Err(anyhow::anyhow!("netlink supervisor stopped")),
+                    Err(error) => break Err(anyhow::anyhow!("netlink supervisor task: {error}")),
                 }
             }
             result = &mut dns_task => {
@@ -157,7 +162,7 @@ pub async fn run(config_path: PathBuf, config_dir: PathBuf, ctl_path: PathBuf) -
         }
     };
 
-    netlink_loop.abort();
+    netlink_task.abort();
     dns_changes.abort();
     control_task.abort();
     result
@@ -233,47 +238,195 @@ async fn is_local(interfaces: &Arc<RwLock<HashMap<String, Vec<IpAddr>>>>, ip: Ip
         .any(|address| *address == ip)
 }
 
-async fn netlink_loop(
+const INTERFACE_RESYNC_INTERVAL: Duration = Duration::from_secs(30);
+const NETLINK_REOPEN_INITIAL_DELAY: Duration = Duration::from_secs(1);
+const NETLINK_REOPEN_MAX_DELAY: Duration = Duration::from_secs(30);
+
+struct NetlinkShared {
     store: Arc<RwLock<Store>>,
     interfaces: Arc<RwLock<HashMap<String, Vec<IpAddr>>>>,
     config: Arc<ArcSwap<LoadedConfig>>,
     dns: Arc<DnsService>,
     gossip: GossipHandle,
-    rx: &mut mpsc::Receiver<NetlinkEvent>,
+    proto: Proto,
+    port: u16,
+}
+
+async fn netlink_supervisor(
+    shared: NetlinkShared,
+    mut monitor_task: JoinHandle<Result<()>>,
+    mut rx: mpsc::Receiver<NetlinkEvent>,
+    mut known_peers: HashSet<SocketAddr>,
 ) {
-    while let Some(event) = rx.recv().await {
-        match event {
-            NetlinkEvent::PeerUp(peer) => {
-                if !is_local(&interfaces, peer.addr.ip()).await {
-                    gossip.add_peer(peer);
+    loop {
+        netlink_loop(&shared, &mut rx, &mut known_peers).await;
+
+        let reason = match monitor_task.await {
+            Ok(Ok(())) => "netlink monitor stopped".to_string(),
+            Ok(Err(error)) => format!("netlink monitor stopped: {error:#}"),
+            Err(error) => format!("netlink monitor task stopped: {error}"),
+        };
+        warn!("{reason}; re-establishing netlink monitor");
+        tokio::time::sleep(NETLINK_REOPEN_INITIAL_DELAY).await;
+
+        let mut delay = NETLINK_REOPEN_INITIAL_DELAY;
+        (monitor_task, rx) = loop {
+            match netlink::monitor(shared.proto, shared.port) {
+                Ok(pair) => break pair,
+                Err(error) => {
+                    warn!("reopening netlink monitor: {error:#}; retrying in {delay:?}");
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(NETLINK_REOPEN_MAX_DELAY);
                 }
             }
-            NetlinkEvent::PeerDown(peer) => gossip.remove_peer(peer),
-            NetlinkEvent::AddrUp { interface, addr } => {
-                {
-                    let mut interfaces = interfaces.write().await;
-                    let values = interfaces.entry(interface).or_default();
-                    if !values.contains(&addr) {
-                        values.push(addr);
+        };
+
+        if let Err(error) = resync_after_restart(&shared, &mut known_peers).await {
+            warn!("resyncing after netlink monitor restart: {error:#}");
+        }
+    }
+}
+
+async fn netlink_loop(
+    shared: &NetlinkShared,
+    rx: &mut mpsc::Receiver<NetlinkEvent>,
+    known_peers: &mut HashSet<SocketAddr>,
+) {
+    let mut resync = tokio::time::interval(INTERFACE_RESYNC_INTERVAL);
+    resync.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    resync.tick().await;
+    loop {
+        tokio::select! {
+            event = rx.recv() => {
+                let Some(event) = event else { break };
+                match event {
+                    NetlinkEvent::PeerUp(peer) => {
+                        if !is_local(&shared.interfaces, peer.addr.ip()).await {
+                            shared.gossip.add_peer(peer.addr);
+                            known_peers.insert(peer.addr);
+                        }
                     }
-                }
-                if let Err(error) = refresh_local(&store, &config, &interfaces, &dns, &gossip).await
-                {
-                    warn!("refreshing interface records: {error:#}");
+                    NetlinkEvent::PeerDown(peer) => {
+                        shared.gossip.remove_peer(peer.addr);
+                        known_peers.remove(&peer.addr);
+                    }
+                    NetlinkEvent::AddrUp { interface, addr } => {
+                        {
+                            let mut interfaces = shared.interfaces.write().await;
+                            let values = interfaces.entry(interface).or_default();
+                            if !values.contains(&addr) {
+                                values.push(addr);
+                                values.sort();
+                            }
+                        }
+                        if let Err(error) = refresh_local(
+                            &shared.store,
+                            &shared.config,
+                            &shared.interfaces,
+                            &shared.dns,
+                            &shared.gossip,
+                        )
+                        .await
+                        {
+                            warn!("refreshing interface records: {error:#}");
+                        }
+                    }
+                    NetlinkEvent::AddrDown { interface, addr } => {
+                        {
+                            let mut interfaces = shared.interfaces.write().await;
+                            if let Some(values) = interfaces.get_mut(&interface) {
+                                values.retain(|value| *value != addr);
+                                if values.is_empty() {
+                                    interfaces.remove(&interface);
+                                }
+                            }
+                        }
+                        if let Err(error) = refresh_local(
+                            &shared.store,
+                            &shared.config,
+                            &shared.interfaces,
+                            &shared.dns,
+                            &shared.gossip,
+                        )
+                        .await
+                        {
+                            warn!("refreshing interface records: {error:#}");
+                        }
+                    }
                 }
             }
-            NetlinkEvent::AddrDown { interface, addr } => {
-                {
-                    let mut interfaces = interfaces.write().await;
-                    if let Some(values) = interfaces.get_mut(&interface) {
-                        values.retain(|value| *value != addr);
-                    }
-                }
-                if let Err(error) = refresh_local(&store, &config, &interfaces, &dns, &gossip).await
-                {
-                    warn!("refreshing interface records: {error:#}");
-                }
+            _ = resync.tick() => {
+                resync_interfaces(shared).await;
             }
         }
     }
+}
+
+async fn resync_interfaces(shared: &NetlinkShared) {
+    let fresh = match netlink::interface_addresses().await {
+        Ok(fresh) => fresh,
+        Err(error) => {
+            warn!("enumerating interface addresses: {error:#}");
+            return;
+        }
+    };
+    let changed = {
+        let mut current = shared.interfaces.write().await;
+        if *current == fresh {
+            false
+        } else {
+            *current = fresh;
+            true
+        }
+    };
+    if changed
+        && let Err(error) = refresh_local(
+            &shared.store,
+            &shared.config,
+            &shared.interfaces,
+            &shared.dns,
+            &shared.gossip,
+        )
+        .await
+    {
+        warn!("refreshing interface records: {error:#}");
+    }
+}
+
+async fn resync_after_restart(
+    shared: &NetlinkShared,
+    known_peers: &mut HashSet<SocketAddr>,
+) -> Result<()> {
+    let snapshot = netlink::snapshot(shared.proto, shared.port).await?;
+    let interfaces_changed = {
+        let mut current = shared.interfaces.write().await;
+        if *current == snapshot.interfaces {
+            false
+        } else {
+            *current = snapshot.interfaces.clone();
+            true
+        }
+    };
+    if interfaces_changed {
+        refresh_local(
+            &shared.store,
+            &shared.config,
+            &shared.interfaces,
+            &shared.dns,
+            &shared.gossip,
+        )
+        .await?;
+    }
+
+    let fresh: HashSet<SocketAddr> = snapshot.peers.iter().map(|peer| peer.addr).collect();
+    for addr in known_peers.difference(&fresh).copied().collect::<Vec<_>>() {
+        shared.gossip.remove_peer(addr);
+        known_peers.remove(&addr);
+    }
+    for peer in &snapshot.peers {
+        if known_peers.insert(peer.addr) {
+            shared.gossip.add_peer(peer.addr);
+        }
+    }
+    Ok(())
 }

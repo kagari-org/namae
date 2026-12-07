@@ -121,7 +121,7 @@ rdns = true               # optional; default true
 
 - A single-label name is expanded under `zone`; dotted names are treated as FQDNs.
 - A leading `*.` creates a wildcard record (e.g. `*.namae.`).
-- `from_interface` is only valid for `A` and `AAAA`. It publishes every address of the matching family on that interface, skipping link-local, tentative, DADFAILED, and loopback addresses.
+- `from_interface` is only valid for `A` and `AAAA`. It publishes every address of the matching family on that interface, skipping link-local, tentative, DADFAILED, and loopback addresses. Interface addresses are tracked from netlink events and periodically re-enumerated to recover from dropped events.
 - A name must use one `publish`, `priority`, and `rdns` value across its records.
 - `publish = false` keeps a record local; it is not gossiped.
 - `rdns = false` suppresses PTR generation for that name.
@@ -136,7 +136,7 @@ At startup, `namae` dumps the routing table and subscribes to netlink route upda
 - it is a unicast route in the main table;
 - it is an IPv4 `/32` or an IPv6 `/128`.
 
-The destination address becomes the peer address; for IPv6, `RTA_OIF` supplies the scope ID. The snapshot queries IPv4 and IPv6 separately and only accepts routes from the main table (254). Manual `seeds` are always merged in, and local addresses are excluded. If the same node is reachable through multiple addresses, only one gossip connection is kept: IPv4 is preferred across families, and within a family the connection with the lower canonical endpoint pair wins. Route monitoring is required; if netlink monitor is unavailable, `namae` exits instead of silently falling back to polling. Failed connection attempts use exponential backoff from 1 second to 60 seconds with jitter, so routes that do not run `namae` are probed only occasionally; a successful connection resets the backoff.
+The destination address becomes the peer address; for IPv6, `RTA_OIF` supplies the scope ID. The snapshot queries IPv4 and IPv6 separately and only accepts routes from the main table (254). Manual `seeds` are always merged in, and local addresses are excluded. If the same node is reachable through multiple addresses, only one gossip connection is kept: IPv4 is preferred across families, and within a family the connection with the lower canonical endpoint pair wins. Route monitoring is required; if the netlink monitor is unavailable at startup, `namae` exits instead of silently falling back to polling. If a running monitor fails, it is re-subscribed with backoff and the routing table and interface addresses are re-enumerated to recover any missed events. Failed connection attempts use exponential backoff from 1 second to 60 seconds with jitter, so routes that do not run `namae` are probed only occasionally; a successful connection resets the backoff.
 
 ### Gossip
 

@@ -219,12 +219,12 @@ pub struct GossipHandle {
 }
 
 impl GossipHandle {
-    pub fn add_peer(&self, peer: Peer) {
-        let _ = self.command_tx.try_send(PeerCommand::Add(peer.addr));
+    pub fn add_peer(&self, addr: SocketAddr) {
+        let _ = self.command_tx.try_send(PeerCommand::Add(addr));
     }
 
-    pub fn remove_peer(&self, peer: Peer) {
-        let _ = self.command_tx.try_send(PeerCommand::Remove(peer.addr));
+    pub fn remove_peer(&self, addr: SocketAddr) {
+        let _ = self.command_tx.try_send(PeerCommand::Remove(addr));
     }
 
     pub async fn publish(&self, diff: LocalDiff) -> Result<()> {
@@ -391,7 +391,7 @@ pub async fn start(
         command_tx,
     };
     for peer in initial_peers {
-        handle.add_peer(peer);
+        handle.add_peer(peer.addr);
     }
     Ok(handle)
 }

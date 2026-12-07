@@ -41,6 +41,8 @@ pub struct Snapshot {
 }
 
 pub async fn snapshot(proto: Proto, port: u16) -> Result<Snapshot> {
+    let interfaces = interface_addresses().await?;
+
     let (connection, handle, _messages) = rtnetlink::new_connection().context("netlink route")?;
     let connection = tokio::spawn(connection);
 
@@ -57,6 +59,24 @@ pub async fn snapshot(proto: Proto, port: u16) -> Result<Snapshot> {
             .context("dumping routes")?;
         routes.extend(batch);
     }
+    connection.abort();
+
+    let mut peers = routes
+        .iter()
+        .filter_map(|route| route_to_peer(route, proto, port))
+        .collect::<Vec<_>>();
+    peers.retain(|peer| {
+        !interfaces
+            .values()
+            .flatten()
+            .any(|address| *address == peer.addr.ip())
+    });
+    Ok(Snapshot { peers, interfaces })
+}
+
+pub async fn interface_addresses() -> Result<HashMap<String, Vec<IpAddr>>> {
+    let (connection, handle, _messages) = rtnetlink::new_connection().context("netlink route")?;
+    let connection = tokio::spawn(connection);
     let addresses = handle
         .address()
         .get()
@@ -66,10 +86,6 @@ pub async fn snapshot(proto: Proto, port: u16) -> Result<Snapshot> {
         .context("dumping addresses")?;
     connection.abort();
 
-    let mut peers = routes
-        .iter()
-        .filter_map(|route| route_to_peer(route, proto, port))
-        .collect::<Vec<_>>();
     let mut interfaces: HashMap<String, Vec<IpAddr>> = HashMap::new();
     for address in &addresses {
         if let Some((interface, ip)) = address_to_entry(address) {
@@ -80,13 +96,7 @@ pub async fn snapshot(proto: Proto, port: u16) -> Result<Snapshot> {
         values.sort();
         values.dedup();
     }
-    peers.retain(|peer| {
-        !interfaces
-            .values()
-            .flatten()
-            .any(|address| *address == peer.addr.ip())
-    });
-    Ok(Snapshot { peers, interfaces })
+    Ok(interfaces)
 }
 
 pub fn monitor(
