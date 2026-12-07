@@ -121,7 +121,7 @@ rdns = true               # optional; default true
 
 - A single-label name is expanded under `zone`; dotted names are treated as FQDNs.
 - A leading `*.` creates a wildcard record (e.g. `*.namae.`).
-- `from_interface` is only valid for `A` and `AAAA`. It publishes every address of the matching family on that interface, skipping link-local, tentative, DADFAILED, and loopback addresses. Interface addresses are tracked from netlink events and periodically re-enumerated to recover from dropped events.
+- `from_interface` is only valid for `A` and `AAAA`. It publishes every address of the matching family on every interface whose name matches the pattern, deduplicating addresses and skipping link-local, tentative, DADFAILED, and loopback addresses. Patterns are globs by default (`eth*`, `veth[0-9]`); prefix with `re:` for a regular expression, e.g. `re:^eth[0-9]+$` (anchored, so it must match the whole interface name). Interface addresses are tracked from netlink events and periodically re-enumerated to recover from dropped events.
 - A name must use one `publish`, `priority`, and `rdns` value across its records.
 - `publish = false` keeps a record local; it is not gossiped.
 - `rdns = false` suppresses PTR generation for that name.
@@ -227,11 +227,12 @@ DIG=$(command -v dig) TC=$(command -v tc) ./tests/netns_scale.sh
 DIG=$(command -v dig) ./tests/netns_mem.sh
 DIG=$(command -v dig) ./tests/netns_ipv6.sh
 DIG=$(command -v dig) ./tests/netns_dualstack.sh
+DIG=$(command -v dig) ./tests/netns_from_interface.sh
 ./tests/netns_backoff.sh
 ./tests/netns_seed.sh
 ```
 
-`netns_e2e.sh` covers a three-node partial mesh, PTR, and route flap. `netns_chaos.sh` covers a four-node ring, partition and heal, 10% packet loss on both links of a node, node offline record expiry, and restart/resync. `netns_scale.sh` covers a six-node ring with a chord, split-brain partition, node loss/restart, packet loss on both links of a node, explicit reload, and delete propagation. `netns_mem.sh` repeatedly restarts nodes, flaps routes, and explicitly reloads unique records while checking RSS, thread count, and file descriptors. `netns_backoff.sh` verifies that a route without `namae` is retried with increasing delays and stops retrying when the route is removed. `netns_ipv6.sh` verifies IPv6 `/128` route discovery and gossip over a veth pair. `netns_dualstack.sh` verifies that a node reachable over multiple IPv4 and IPv6 addresses keeps a single stable gossip connection, preferring IPv4 and then a deterministic endpoint key. `netns_seed.sh` verifies that a manual seed is connected, stays connected while either the seed or its route is still present, and disconnects when both are removed.
+`netns_e2e.sh` covers a three-node partial mesh, PTR, and route flap. `netns_chaos.sh` covers a four-node ring, partition and heal, 10% packet loss on both links of a node, node offline record expiry, and restart/resync. `netns_scale.sh` covers a six-node ring with a chord, split-brain partition, node loss/restart, packet loss on both links of a node, explicit reload, and delete propagation. `netns_mem.sh` repeatedly restarts nodes, flaps routes, and explicitly reloads unique records while checking RSS, thread count, and file descriptors. `netns_backoff.sh` verifies that a route without `namae` is retried with increasing delays and stops retrying when the route is removed. `netns_ipv6.sh` verifies IPv6 `/128` route discovery and gossip over a veth pair. `netns_dualstack.sh` verifies that a node reachable over multiple IPv4 and IPv6 addresses keeps a single stable gossip connection, preferring IPv4 and then a deterministic endpoint key. `netns_from_interface.sh` verifies glob and regex interface matching and address deduplication. `netns_seed.sh` verifies that a manual seed is connected, stays connected while either the seed or its route is still present, and disconnects when both are removed.
 
 ## Documentation
 

@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use hickory_proto::rr::{Name, RecordType};
 use serde::Deserialize;
 
-use crate::store::{RecordData, RecordTarget, ResolvedRecord};
+use crate::store::{InterfacePattern, RecordData, RecordTarget, ResolvedRecord};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Proto(pub Option<u8>);
@@ -352,7 +352,7 @@ fn resolve_records(zone: &Name, specs: &[RecordSpec]) -> Result<Vec<ResolvedReco
                         spec.name
                     );
                 }
-                RecordTarget::Interface(interface.clone())
+                RecordTarget::Interface(InterfacePattern::new(interface)?)
             }
         };
         records.push(ResolvedRecord {
@@ -518,5 +518,43 @@ value = "fd00::1"
             normalize_name("*.namae.", &zone).unwrap().to_string(),
             "*.namae."
         );
+    }
+
+    #[test]
+    fn from_interface_accepts_globs_and_regexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("namae.toml");
+        write(
+            dir.path(),
+            "namae.toml",
+            r#"
+zone = "example."
+secret = "test"
+
+[[records]]
+name = "a"
+type = "A"
+from_interface = "eth*"
+
+[[records]]
+name = "b"
+type = "AAAA"
+from_interface = "re:^veth[0-9]+$"
+"#,
+        );
+        let loaded = LoadedConfig::load(&main, &dir.path().join("d")).unwrap();
+        assert_eq!(loaded.records.len(), 2);
+    }
+
+    #[test]
+    fn invalid_from_interface_pattern_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("namae.toml");
+        write(
+            dir.path(),
+            "namae.toml",
+            "zone = \"example.\"\nsecret = \"test\"\n\n[[records]]\nname = \"a\"\ntype = \"A\"\nfrom_interface = \"re:(\"\n",
+        );
+        assert!(LoadedConfig::load(&main, &dir.path().join("d")).is_err());
     }
 }

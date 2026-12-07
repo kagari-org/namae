@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use hickory_proto::rr::{Name, RecordType};
 use sha2::{Digest, Sha256};
 
@@ -99,9 +99,42 @@ pub struct ResolvedRecord {
 }
 
 #[derive(Clone, Debug)]
+pub enum InterfacePattern {
+    Glob(glob::Pattern),
+    Regex(regex::Regex),
+}
+
+impl InterfacePattern {
+    pub fn new(raw: &str) -> Result<Self> {
+        let raw = raw.trim();
+        if let Some(pattern) = raw.strip_prefix("re:") {
+            if pattern.is_empty() {
+                bail!("from_interface regex must not be empty");
+            }
+            let regex = regex::Regex::new(&format!("^(?:{pattern})$"))
+                .with_context(|| format!("invalid interface regex {raw:?}"))?;
+            return Ok(Self::Regex(regex));
+        }
+        if raw.is_empty() {
+            bail!("from_interface pattern must not be empty");
+        }
+        let glob =
+            glob::Pattern::new(raw).with_context(|| format!("invalid interface glob {raw:?}"))?;
+        Ok(Self::Glob(glob))
+    }
+
+    pub fn matches(&self, interface: &str) -> bool {
+        match self {
+            Self::Glob(pattern) => pattern.matches(interface),
+            Self::Regex(regex) => regex.is_match(interface),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub enum RecordTarget {
     Value(RecordData),
-    Interface(String),
+    Interface(InterfacePattern),
 }
 
 #[derive(Clone, Debug)]
@@ -246,8 +279,15 @@ impl Store {
                     rtype: data.rtype(),
                     data: data.clone(),
                 }),
-                RecordTarget::Interface(interface) => {
-                    for ip in interfaces.get(interface).into_iter().flatten() {
+                RecordTarget::Interface(pattern) => {
+                    let mut addresses = interfaces
+                        .iter()
+                        .filter(|(interface, _)| pattern.matches(interface))
+                        .flat_map(|(_, addresses)| addresses.iter().copied())
+                        .collect::<Vec<_>>();
+                    addresses.sort();
+                    addresses.dedup();
+                    for ip in &addresses {
                         let data = match (record.rtype, ip) {
                             (RecordType::A, IpAddr::V4(ip)) => RecordData::A(*ip),
                             (RecordType::AAAA, IpAddr::V6(ip)) => RecordData::Aaaa(*ip),
@@ -748,6 +788,80 @@ mod tests {
                 data: RecordData::A(ip.parse().unwrap()),
             }],
         }
+    }
+
+    fn interface(pattern: &str) -> InterfacePattern {
+        InterfacePattern::new(pattern).unwrap()
+    }
+
+    fn addresses(values: &[&str]) -> Vec<IpAddr> {
+        values.iter().map(|value| value.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn interface_patterns_match_globs_and_regexes() {
+        assert!(interface("eth0").matches("eth0"));
+        assert!(!interface("eth0").matches("eth0.100"));
+
+        assert!(interface("eth*").matches("eth0"));
+        assert!(interface("eth*").matches("eth"));
+        assert!(!interface("eth*").matches("veth0"));
+
+        assert!(interface("veth[0-9]").matches("veth3"));
+        assert!(!interface("veth[0-9]").matches("vethx"));
+
+        assert!(interface("re:^eth[0-9]+$").matches("eth12"));
+        assert!(!interface("re:^eth[0-9]+$").matches("ethx"));
+        assert!(!interface("re:^eth[0-9]+$").matches("myeth0"));
+
+        assert!(interface("re:eth[0-9]+").matches("eth12"));
+        assert!(!interface("re:eth[0-9]+").matches("myeth0"));
+
+        assert!(interface("re:(?i)^ETH[0-9]+$").matches("eth7"));
+    }
+
+    #[test]
+    fn invalid_interface_patterns_are_rejected() {
+        assert!(InterfacePattern::new("re:(").is_err());
+        assert!(InterfacePattern::new("[").is_err());
+        assert!(InterfacePattern::new("").is_err());
+        assert!(InterfacePattern::new("re:").is_err());
+    }
+
+    #[test]
+    fn from_interface_matches_multiple_interfaces_and_dedups() {
+        let mut store = Store::new(zone(), 1, 1);
+        let name = Name::from_str("a.namae.").unwrap();
+        let mut interfaces = HashMap::new();
+        interfaces.insert("eth0".to_owned(), addresses(&["10.0.0.1", "10.0.0.2"]));
+        interfaces.insert("eth1".to_owned(), addresses(&["10.0.0.1", "10.0.0.3"]));
+        interfaces.insert("veth0".to_owned(), addresses(&["10.0.0.9"]));
+
+        let records = vec![ResolvedRecord {
+            name: name.clone(),
+            rtype: RecordType::A,
+            target: RecordTarget::Interface(interface("eth*")),
+            ttl: Some(60),
+            priority: 100,
+            publish: true,
+            rdns: true,
+        }];
+        store.set_local_records(&records, &interfaces, 60).unwrap();
+
+        let resolved = store.resolve(&name).unwrap();
+        let got = resolved
+            .records
+            .iter()
+            .map(|record| record.data.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            got,
+            vec![
+                RecordData::A("10.0.0.1".parse().unwrap()),
+                RecordData::A("10.0.0.2".parse().unwrap()),
+                RecordData::A("10.0.0.3".parse().unwrap()),
+            ]
+        );
     }
 
     #[test]
