@@ -108,6 +108,7 @@ async fn handle_request(request: Request, state: &ControlState) -> Value {
                 "gossip": {
                     "frames_in": stats.frames_in.load(std::sync::atomic::Ordering::Relaxed),
                     "frames_out": stats.frames_out.load(std::sync::atomic::Ordering::Relaxed),
+                    "frames_dropped": stats.frames_dropped.load(std::sync::atomic::Ordering::Relaxed),
                     "snapshots_in": stats.snapshots_in.load(std::sync::atomic::Ordering::Relaxed),
                     "deltas_in": stats.deltas_in.load(std::sync::atomic::Ordering::Relaxed),
                     "heartbeats_in": stats.heartbeats_in.load(std::sync::atomic::Ordering::Relaxed),

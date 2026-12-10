@@ -26,11 +26,15 @@ use hickory_server::{
 use tokio::net::{TcpListener, UdpSocket};
 use tracing::error;
 
-use crate::store::{RecordData, Store};
+use crate::{
+    metrics::{DnsProtocol, Metrics},
+    store::{RecordData, Store},
+};
 
 #[derive(Clone)]
 pub struct DnsHandler {
     catalog: Arc<ArcSwap<DnsCatalog>>,
+    metrics: Arc<Metrics>,
 }
 
 #[async_trait::async_trait]
@@ -40,6 +44,10 @@ impl RequestHandler for DnsHandler {
         request: &Request,
         mut response_handle: R,
     ) -> ResponseInfo {
+        let protocol = DnsProtocol::from_hickory(request.protocol());
+        let rtype = request
+            .request_info()
+            .map_or(RecordType::Unknown(0), |info| info.query.query_type());
         let catalog = self.catalog.load_full();
         if request.message_type() == MessageType::Query
             && request.op_code() == OpCode::Query
@@ -83,7 +91,7 @@ impl RequestHandler for DnsHandler {
             }
             let response =
                 builder.build(header, answer.records.iter(), &[], answer.soa.iter(), &[]);
-            return response_handle
+            let info = response_handle
                 .send_response(response)
                 .await
                 .unwrap_or_else(|error| {
@@ -92,11 +100,17 @@ impl RequestHandler for DnsHandler {
                     header.set_response_code(ResponseCode::ServFail);
                     header.into()
                 });
+            self.metrics
+                .observe_dns(protocol, rtype, info.response_code());
+            return info;
         }
-        catalog
+        let info = catalog
             .catalog
             .handle_request(request, response_handle)
-            .await
+            .await;
+        self.metrics
+            .observe_dns(protocol, rtype, info.response_code());
+        info
     }
 }
 
@@ -228,15 +242,22 @@ pub struct DnsService {
     catalog: Arc<ArcSwap<DnsCatalog>>,
     zone: Name,
     negative_ttl: u32,
+    metrics: Arc<Metrics>,
 }
 
 impl DnsService {
-    pub fn new(zone: Name, store: &Store, negative_ttl: u32) -> Result<Self> {
+    pub fn new(
+        zone: Name,
+        store: &Store,
+        negative_ttl: u32,
+        metrics: Arc<Metrics>,
+    ) -> Result<Self> {
         let catalog = build_catalog(&zone, store, negative_ttl)?;
         Ok(Self {
             catalog: Arc::new(ArcSwap::from_pointee(catalog)),
             zone,
             negative_ttl,
+            metrics,
         })
     }
 
@@ -249,6 +270,7 @@ impl DnsService {
     pub fn handler(&self) -> DnsHandler {
         DnsHandler {
             catalog: self.catalog.clone(),
+            metrics: self.metrics.clone(),
         }
     }
 
@@ -403,7 +425,10 @@ fn reverse_name(address: IpAddr) -> Name {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{RecordData, RecordTarget, ResolvedRecord};
+    use crate::{
+        metrics::Metrics,
+        store::{RecordData, RecordTarget, ResolvedRecord},
+    };
     use hickory_proto::{
         op::{Message, MessageType, OpCode, Query},
         rr::RecordType,
@@ -431,7 +456,8 @@ mod tests {
                 60,
             )
             .unwrap();
-        let service = Arc::new(DnsService::new(zone, &store, 30).unwrap());
+        let service =
+            Arc::new(DnsService::new(zone, &store, 30, Arc::new(Metrics::default())).unwrap());
         let addr: SocketAddr = "127.0.0.1:15354".parse().unwrap();
         let handle = tokio::spawn(async move { service.serve(&[addr]).await });
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -463,13 +489,17 @@ mod tests {
 #[cfg(test)]
 mod semantics_tests {
     use super::*;
-    use crate::store::{RecordData, RecordTarget, ResolvedRecord};
+    use crate::{
+        gossip::GossipStats,
+        metrics::Metrics,
+        store::{RecordData, RecordTarget, ResolvedRecord},
+    };
     use hickory_proto::{
         op::{Message, MessageType, OpCode, Query, ResponseCode},
         rr::RecordType,
         serialize::binary::BinEncodable,
     };
-    use std::{collections::HashMap, net::SocketAddr};
+    use std::{collections::HashMap, net::SocketAddr, time::Instant};
     use tokio::task::JoinHandle;
 
     fn record(name: &str, rtype: RecordType, data: RecordData) -> ResolvedRecord {
@@ -484,16 +514,25 @@ mod semantics_tests {
         }
     }
 
-    async fn start(zone: Name, records: Vec<ResolvedRecord>, port: u16) -> JoinHandle<Result<()>> {
+    async fn start_with_metrics(
+        zone: Name,
+        records: Vec<ResolvedRecord>,
+        port: u16,
+        metrics: Arc<Metrics>,
+    ) -> JoinHandle<Result<()>> {
         let mut store = Store::new(zone.clone(), 1, 1);
         store
             .set_local_records(&records, &HashMap::new(), 60)
             .unwrap();
-        let service = Arc::new(DnsService::new(zone, &store, 30).unwrap());
+        let service = Arc::new(DnsService::new(zone, &store, 30, metrics).unwrap());
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         let handle = tokio::spawn(async move { service.serve(&[addr]).await });
         tokio::time::sleep(Duration::from_millis(100)).await;
         handle
+    }
+
+    async fn start(zone: Name, records: Vec<ResolvedRecord>, port: u16) -> JoinHandle<Result<()>> {
+        start_with_metrics(zone, records, port, Arc::new(Metrics::default())).await
     }
 
     async fn ask(port: u16, name: &str, rtype: RecordType) -> Message {
@@ -612,6 +651,37 @@ mod semantics_tests {
 
         let response = ask(15359, "1.0.0.10.in-addr.arpa.", RecordType::PTR).await;
         assert_eq!(response.response_code(), ResponseCode::NXDomain);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn dns_queries_are_counted() {
+        let zone = Name::from_str("namae.").unwrap();
+        let metrics = Arc::new(Metrics::default());
+        let records = vec![record(
+            "host.namae.",
+            RecordType::A,
+            RecordData::A("10.0.0.1".parse().unwrap()),
+        )];
+        let handle = start_with_metrics(zone.clone(), records, 15360, metrics.clone()).await;
+        let response = ask(15360, "host.namae.", RecordType::A).await;
+        assert_eq!(response.response_code(), ResponseCode::NoError);
+
+        let store = Store::new(zone, 1, 1);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let text = metrics.render(&store, &GossipStats::default(), Instant::now());
+            if text.contains("namae_dns_queries_total{protocol=\"udp\",type=\"A\"} 1")
+                && text.contains("namae_dns_responses_total{protocol=\"udp\",rcode=\"NOERROR\"} 1")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "DNS metrics were not recorded:\n{text}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         handle.abort();
     }
 

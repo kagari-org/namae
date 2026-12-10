@@ -19,6 +19,7 @@ records ──────────────► local DNS server ───
 - **Route-driven peer discovery** — reads `proto bird` host routes from netlink; IPv4 `/32` and IPv6 `/128` routes become peers.
 - **Works with partial connectivity** — heartbeat, delta, and digest anti-entropy keep records moving across multiple hops; a full mesh is not required.
 - **Authoritative local DNS** — serves `A`, `AAAA`, `CNAME`, `TXT`, wildcard, and synthesized `PTR` records for a private zone.
+- **Prometheus metrics** — an optional HTTP endpoint exposes DNS, gossip, and record-store counters and gauges.
 - **Reloadable configuration** — a main TOML file plus a drop-in directory.
 - **Stateless by design** — no record database, no node-id file; a restarted node resynchronizes from its peers.
 - **Authenticated gossip** — HMAC-SHA256 handshake and per-frame authentication with a shared secret.
@@ -46,6 +47,7 @@ Main configuration lives in `/etc/namae.toml`:
 ```toml
 zone = "namae."
 dns_listen = ["127.0.0.1:15353"]
+# metrics_listen = ["127.0.0.1:9100"]
 port = 7654
 secret = "change-me"
 
@@ -95,6 +97,7 @@ All options are top-level. `zone` is required.
 |---|---|---|
 | `zone` | required | Authoritative forward zone, e.g. `namae.` |
 | `dns_listen` | `["127.0.0.1:15353"]` | DNS UDP/TCP listen addresses |
+| `metrics_listen` | `[]` (disabled) | Prometheus HTTP listen addresses; serves `GET /metrics` |
 | `port` | `7654` | Gossip listen/connect port |
 | `secret` / `secret_file` | at least one | Shared HMAC secret; mutually exclusive |
 | `seeds` | `[]` | Manual peers, e.g. `"10.0.0.2:7654"` |
@@ -178,6 +181,28 @@ namae ctl sync
 
 The default control socket is `/run/namae/ctl.sock`; override it with `--socket`.
 
+## Metrics
+
+Set `metrics_listen` to expose a Prometheus scrape endpoint:
+
+```toml
+metrics_listen = ["127.0.0.1:9100"]
+```
+
+Each address serves `GET /metrics` in the Prometheus text exposition format. `HEAD` is also accepted; other paths return `404`, and other methods return `405`.
+
+The exposition includes:
+
+- process identity: `namae_build_info`, `namae_node_info`, `namae_uptime_seconds`;
+- record store: `namae_names_local`, `namae_records_local`, `namae_names_published`, `namae_origins_remote`, `namae_names_remote`, `namae_names_resolved`, `namae_tombstones`, `namae_conflicts`, `namae_local_seq`;
+- gossip: `namae_gossip_peers` and `namae_gossip_*_total` counters;
+- DNS: `namae_dns_queries_total` and `namae_dns_responses_total`, labeled by transport, query type, and response code;
+- configuration reloads and scrapes: `namae_config_reloads_total`, `namae_metrics_scrapes_total`.
+
+The endpoint has no authentication. Bind it to a loopback or management address; the exposition includes the node ID and zone but not record contents.
+
+Changing `metrics_listen` requires a restart.
+
 ## Reload
 
 The daemon does not watch files. After changing the main config, a drop-in, or `secret_file`, run `namae ctl reload` or send `SIGHUP`.
@@ -187,7 +212,7 @@ The daemon does not watch files. After changing the main config, a drop-in, or `
 - Valid configuration is swapped atomically.
 - Invalid configuration is rejected and the previous one stays active.
 - Records, seeds, TTLs, and intervals reload without a restart.
-- Changing `zone`, `dns_listen`, `port`, or `id` requires a restart.
+- Changing `zone`, `dns_listen`, `metrics_listen`, `port`, or `id` requires a restart.
 - Changing the secret closes existing gossip connections and reconnects with the new key.
 
 ## Security model

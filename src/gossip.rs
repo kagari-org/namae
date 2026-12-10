@@ -47,6 +47,7 @@ fn retry_delay(attempt: u32) -> Duration {
 pub struct GossipStats {
     pub frames_in: AtomicU64,
     pub frames_out: AtomicU64,
+    pub frames_dropped: AtomicU64,
     pub peer_count: AtomicU64,
     pub snapshots_in: AtomicU64,
     pub deltas_in: AtomicU64,
@@ -797,6 +798,8 @@ impl Shared {
             };
             if tx.try_send(frame).is_ok() {
                 self.stats.frames_out.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.stats.frames_dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
     }

@@ -1,5 +1,6 @@
 zone = "namae."
 dns_listen = ["127.0.0.1:15353"]
+# metrics_listen = ["127.0.0.1:9100"]
 port = 7654
 secret = "change-me"
 proto = "bird"

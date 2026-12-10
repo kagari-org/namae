@@ -20,6 +20,7 @@ use crate::{
     control::{self, ControlState},
     dns::DnsService,
     gossip::{self, GossipHandle},
+    metrics::{self, Metrics, MetricsState},
     netlink::{self, NetlinkEvent},
     store::Store,
 };
@@ -32,6 +33,8 @@ pub async fn run(config_path: PathBuf, config_dir: PathBuf, ctl_path: PathBuf) -
             .with_context(|| format!("loading {}", config_path.display()))?,
     );
     let node_id = loaded.node_id();
+    let started = Instant::now();
+    let metrics = Arc::new(Metrics::default());
     let session = rand::random();
     let snapshot = netlink::snapshot(loaded.raw.proto, loaded.raw.port).await?;
     let interfaces = Arc::new(RwLock::new(snapshot.interfaces.clone()));
@@ -54,6 +57,7 @@ pub async fn run(config_path: PathBuf, config_dir: PathBuf, ctl_path: PathBuf) -
         loaded.zone.clone(),
         &*store.read().await,
         loaded.raw.negative_ttl,
+        metrics.clone(),
     )?);
     let config = Arc::new(ArcSwap::from(loaded.clone()));
     let route_peers = Arc::new(RwLock::new(
@@ -89,10 +93,20 @@ pub async fn run(config_path: PathBuf, config_dir: PathBuf, ctl_path: PathBuf) -
             store: store.clone(),
             gossip: gossip.clone(),
             reload_tx,
-            started: Instant::now(),
+            started,
         };
         let path = ctl_path.clone();
         tokio::spawn(async move { control::serve(&path, state).await })
+    };
+
+    let mut metrics_task = if loaded.raw.metrics_listen.is_empty() {
+        None
+    } else {
+        let state = MetricsState::new(metrics.clone(), store.clone(), gossip.clone(), started);
+        let listen = loaded.raw.metrics_listen.clone();
+        Some(tokio::spawn(
+            async move { metrics::serve(&listen, state).await },
+        ))
     };
 
     let (monitor_task, netlink_rx) =
@@ -105,6 +119,7 @@ pub async fn run(config_path: PathBuf, config_dir: PathBuf, ctl_path: PathBuf) -
         gossip: gossip.clone(),
         seeds: seeds.clone(),
         route_peers: route_peers.clone(),
+        metrics: metrics.clone(),
         proto: loaded.raw.proto,
         port: loaded.raw.port,
     };
@@ -135,11 +150,12 @@ pub async fn run(config_path: PathBuf, config_dir: PathBuf, ctl_path: PathBuf) -
     tokio::pin!(ctrl_c);
 
     info!(
-        "namae {} node={:X} zone={} dns={:?} port={} peers={}",
+        "namae {} node={:X} zone={} dns={:?} metrics={:?} port={} peers={}",
         env!("CARGO_PKG_VERSION"),
         node_id,
         loaded.zone,
         loaded.dns_listen(),
+        loaded.raw.metrics_listen,
         loaded.raw.port,
         initial_peer_count
     );
@@ -179,16 +195,37 @@ pub async fn run(config_path: PathBuf, config_dir: PathBuf, ctl_path: PathBuf) -
                     Err(error) => break Err(anyhow::anyhow!("DNS task: {error}")),
                 }
             }
+            result = async {
+                match metrics_task.as_mut() {
+                    Some(task) => task.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match result {
+                    Ok(Ok(())) => break Err(anyhow::anyhow!("metrics server stopped")),
+                    Ok(Err(error)) => break Err(error.context("metrics server")),
+                    Err(error) => break Err(anyhow::anyhow!("metrics task: {error}")),
+                }
+            }
         }
     };
 
     netlink_task.abort();
     dns_changes.abort();
     control_task.abort();
+    if let Some(task) = &metrics_task {
+        task.abort();
+    }
     result
 }
 
 async fn reload(config_path: &Path, config_dir: &Path, shared: &Runtime) -> Result<()> {
+    let result = reload_inner(config_path, config_dir, shared).await;
+    shared.metrics.record_reload(result.is_ok());
+    result
+}
+
+async fn reload_inner(config_path: &Path, config_dir: &Path, shared: &Runtime) -> Result<()> {
     let new = LoadedConfig::load(config_path, config_dir)?;
     let old = shared.config.load();
     if new.zone != old.zone {
@@ -199,6 +236,9 @@ async fn reload(config_path: &Path, config_dir: &Path, shared: &Runtime) -> Resu
     }
     if new.raw.dns_listen != old.raw.dns_listen {
         warn!("changing dns_listen requires a restart");
+    }
+    if new.raw.metrics_listen != old.raw.metrics_listen {
+        warn!("changing metrics_listen requires a restart");
     }
     if let Some(id) = new.raw.id
         && id != old.node_id()
@@ -314,6 +354,7 @@ struct Runtime {
     gossip: GossipHandle,
     seeds: Arc<RwLock<HashSet<SocketAddr>>>,
     route_peers: Arc<RwLock<HashSet<SocketAddr>>>,
+    metrics: Arc<Metrics>,
     proto: Proto,
     port: u16,
 }

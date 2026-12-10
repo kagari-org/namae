@@ -56,6 +56,12 @@ A full mesh is not required:
 - Gossip frames are authenticated but not encrypted.
 - Per-node Ed25519 signatures are the path for protecting against malicious members.
 
+### Observability
+
+- Metrics are opt-in through `metrics_listen`; there is no default listener or push agent.
+- The HTTP endpoint serves the Prometheus text format and has no authentication, so it should be bound to a trusted address.
+- DNS, gossip, record-store, and reload metrics are derived from existing state and lock-free atomics.
+
 ## Non-goals
 
 - L2, broadcast, or multicast discovery.

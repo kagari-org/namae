@@ -76,10 +76,11 @@ async fn main() -> Result<()> {
         Command::Check { config, config_dir } => {
             let loaded = LoadedConfig::load(&config, &config_dir)?;
             println!(
-                "ok: zone={} records={} dns={:?} port={} node_id={:X}",
+                "ok: zone={} records={} dns={:?} metrics={:?} port={} node_id={:X}",
                 loaded.zone,
                 loaded.records.len(),
                 loaded.dns_listen(),
+                loaded.raw.metrics_listen,
                 loaded.raw.port,
                 loaded.node_id()
             );

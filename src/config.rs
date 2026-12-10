@@ -97,6 +97,8 @@ pub struct Config {
     pub zone: String,
     #[serde(default = "default_dns_listen")]
     pub dns_listen: Vec<SocketAddr>,
+    #[serde(default)]
+    pub metrics_listen: Vec<SocketAddr>,
     #[serde(default = "default_port")]
     pub port: u16,
     pub secret: Option<String>,
@@ -452,6 +454,30 @@ value = "fd00::1"
         assert_eq!(loaded.records.len(), 2);
         assert_eq!(loaded.zone.to_string(), "example.");
         assert_eq!(loaded.records[0].name.to_string(), "a.example.");
+    }
+
+    #[test]
+    fn metrics_listen_defaults_to_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("namae.toml");
+        write(
+            dir.path(),
+            "namae.toml",
+            "zone = \"example.\"\nsecret = \"test\"\n",
+        );
+        let loaded = LoadedConfig::load(&main, &dir.path().join("d")).unwrap();
+        assert!(loaded.raw.metrics_listen.is_empty());
+
+        write(
+            dir.path(),
+            "namae.toml",
+            "zone = \"example.\"\nsecret = \"test\"\nmetrics_listen = [\"127.0.0.1:9100\"]\n",
+        );
+        let loaded = LoadedConfig::load(&main, &dir.path().join("d")).unwrap();
+        assert_eq!(
+            loaded.raw.metrics_listen,
+            vec!["127.0.0.1:9100".parse().unwrap()]
+        );
     }
 
     #[test]

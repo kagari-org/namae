@@ -149,6 +149,18 @@ pub struct LocalDiff {
     pub deletes: Vec<(Name, u64)>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StoreStats {
+    pub local_names: usize,
+    pub local_records: usize,
+    pub published_names: usize,
+    pub remote_origins: usize,
+    pub remote_names: usize,
+    pub resolved_names: usize,
+    pub tombstones: usize,
+    pub conflicts: usize,
+}
+
 impl LocalDiff {
     pub fn is_empty(&self) -> bool {
         self.upserts.is_empty() && self.deletes.is_empty()
@@ -733,6 +745,35 @@ impl Store {
             names.insert(name.clone(), entry.entry.clone());
         }
         names
+    }
+
+    pub fn stats(&self) -> StoreStats {
+        let mut resolved = HashSet::new();
+        let mut candidates = HashMap::<&Name, usize>::new();
+        for entries in self.remote.values() {
+            for name in entries.keys() {
+                resolved.insert(name);
+                *candidates.entry(name).or_insert(0) += 1;
+            }
+        }
+        for name in self.local.keys() {
+            resolved.insert(name);
+            *candidates.entry(name).or_insert(0) += 1;
+        }
+        StoreStats {
+            local_names: self.local.len(),
+            local_records: self
+                .local
+                .values()
+                .map(|entry| entry.entry.records.len())
+                .sum(),
+            published_names: self.local.values().filter(|entry| entry.publish).count(),
+            remote_origins: self.meta.len(),
+            remote_names: self.remote.values().map(HashMap::len).sum(),
+            resolved_names: resolved.len(),
+            tombstones: self.tombstones.len(),
+            conflicts: candidates.values().filter(|count| **count > 1).count(),
+        }
     }
 }
 

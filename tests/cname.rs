@@ -1,4 +1,4 @@
-use std::{collections::HashMap, net::SocketAddr, str::FromStr, time::Duration};
+use std::{collections::HashMap, net::SocketAddr, str::FromStr, sync::Arc, time::Duration};
 
 use hickory_proto::{
     op::{Edns, Message, MessageType, OpCode, Query, ResponseCode},
@@ -8,6 +8,7 @@ use hickory_proto::{
 use hickory_server::ServerFuture;
 use namae::{
     dns::DnsService,
+    metrics::Metrics,
     store::{RecordData, RecordTarget, ResolvedRecord, Store},
 };
 use tokio::{
@@ -61,7 +62,13 @@ impl Server {
         store
             .set_local_records(&records, &HashMap::new(), 60)
             .unwrap();
-        let service = DnsService::new(store.zone().clone(), &store, 30).unwrap();
+        let service = DnsService::new(
+            store.zone().clone(),
+            &store,
+            30,
+            Arc::new(Metrics::default()),
+        )
+        .unwrap();
         let mut server = ServerFuture::new(service.handler());
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = udp.local_addr().unwrap();
